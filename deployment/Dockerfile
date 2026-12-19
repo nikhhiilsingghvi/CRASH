@@ -26,7 +26,6 @@ COPY . .
 
 # Expose FastAPI and Prometheus metrics ports
 EXPOSE 8000
-EXPOSE 8001
 
 # Run the inference server
-CMD ["python3", "deployment/app.py"]
+CMD ["python3", "-m", "uvicorn", "api.server:app", "--host", "0.0.0.0", "--port", "8000"]

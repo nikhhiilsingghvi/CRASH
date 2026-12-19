@@ -16,8 +16,10 @@ import argparse
 from ultralytics import YOLO
 import torchvision.transforms as T
 from scripts.train_fusion import CrashPredictionSystem
+from inference.motion import FORGET_AFTER, time_to_collision, update_motion
 
 ROOT = Path(__file__).resolve().parent.parent
+ROAD_USERS = {'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck'}
 
 
 def draw_detections(frame, detections):
@@ -94,35 +96,36 @@ class CrashDetectionPipeline:
         det_model_path = self.config.get('models', {}).get(
             'detection', str(ROOT / 'checkpoints/detection/run/weights/best.pt')
         )
-        self.detector_model = YOLO(det_model_path) if Path(det_model_path).exists() else None
+        self.detector_model = YOLO(det_model_path) if Path(det_model_path).exists() or Path(det_model_path).name == det_model_path else None
         self.track_history = {}  # track_id -> history
-        self.next_track_id = 0
 
     def _detect(self, frame):
-        """Run YOLOv8 detection on a frame."""
+        """YOLOv8 detection with ByteTrack IDs that persist across frames."""
+        # shortcut: tracker state is per process, so run one process per camera
         if self.detector_model is None:
             return []
-        results = self.detector_model(frame, verbose=False)[0]
+        conf = self.config['edge'].get('detection', {}).get('confidence_threshold', 0.3)
+        results = self.detector_model.track(
+            frame, persist=True, tracker='bytetrack.yaml', conf=conf, verbose=False)[0]
         detections = []
         for box in results.boxes:
             x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
             detections.append({
                 'bbox': [float(x1), float(y1), float(x2-x1), float(y2-y1)],
                 'confidence': float(box.conf[0]),
-                'class': results.names[int(box.cls[0])]
+                'class': results.names[int(box.cls[0])],
+                'track_id': None if box.id is None else int(box.id[0])
             })
         return detections
 
-    def _track(self, detections):
-        """Simple centroid-based tracker."""
-        tracks = []
-        for i, det in enumerate(detections):
-            track_id = self.next_track_id + i
-            bbox = det['bbox']
-            tracks.append({**det, 'track_id': track_id,
-                            'vx': 0.0, 'vy': 0.0, 'ax': 0.0, 'ay': 0.0,
-                            'heading': 0.0})
-        self.next_track_id += len(detections)
+    def _track(self, detections, now):
+        """Add velocity and acceleration to every detection that has a track ID."""
+        alpha = self.config['edge'].get('speed_estimation', {}).get('smoothing_alpha', 0.7)
+        tracks = [update_motion(self.track_history, dict(det), now, alpha)
+                  for det in detections
+                  if det.get('track_id') is not None and det['class'] in ROAD_USERS]
+        for track_id in [i for i, h in self.track_history.items() if now - h['t'] > FORGET_AFTER]:
+            del self.track_history[track_id]
         return tracks
 
     def _init_cloud_components(self):
@@ -168,8 +171,9 @@ class CrashDetectionPipeline:
             level = 'none'
         return {'level': level, 'score': float(score)}
 
-    def process_frame(self, frame: np.ndarray) -> dict:
+    def process_frame(self, frame: np.ndarray, timestamp: float = None) -> dict:
         start_time = time.time()
+        now = start_time if timestamp is None else timestamp
 
         # Detection + Tracking
         det_start = time.time()
@@ -177,7 +181,7 @@ class CrashDetectionPipeline:
         det_time = (time.time() - det_start) * 1000
 
         track_start = time.time()
-        tracks = self._track(detections)
+        tracks = self._track(detections, now)
         track_time = (time.time() - track_start) * 1000
 
         features = self._extract_features(frame, tracks)
@@ -188,7 +192,7 @@ class CrashDetectionPipeline:
             'tracks': tracks,
             'crash_probability': 0.0,
             'risk_level': 'none',
-            'time_to_collision': None,
+            'time_to_collision': time_to_collision(tracks, horizon=self._ttc_warning()),
             'alert': None
         }
 
@@ -251,6 +255,14 @@ class CrashDetectionPipeline:
             cloud_time = (time.time() - cloud_start) * 1000
             self.latency_tracker['cloud'].append(cloud_time)
         
+        if result['time_to_collision'] is not None:
+            if result['risk_level'] != 'critical':
+                result['risk_level'] = 'high'
+            if result['alert'] is None:
+                result['alert'] = self._generate_alert(result, tracks)
+                self.alert_history.append(result['alert'])
+            result['alert']['time_to_collision'] = result['time_to_collision']
+
         # Track latencies
         total_time = (time.time() - start_time) * 1000
         self.latency_tracker['detection'].append(det_time)
@@ -265,6 +277,10 @@ class CrashDetectionPipeline:
         
         return result
     
+    def _ttc_warning(self) -> float:
+        """Warn when a collision is predicted within this many seconds."""
+        return self.config.get('alerts', {}).get('ttc_warning_seconds', 5.0)
+
     def _extract_features(self, frame: np.ndarray, tracks: list) -> torch.Tensor:
         """
         Resize and normalize image for ResNet backbone
@@ -381,6 +397,8 @@ class CrashDetectionPipeline:
             out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
         
         frame_count = 0
+        source_fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        is_file = Path(video_path).exists()
         print(f"Processing video at {fps} FPS...")
         
         while True:
@@ -389,7 +407,8 @@ class CrashDetectionPipeline:
                 break
             
             # Process frame
-            result = self.process_frame(frame)
+            # video files run faster or slower than real time, so use the frame's own time
+            result = self.process_frame(frame, frame_count / source_fps if is_file else None)
             
             # Visualize
             if self.config['output']['draw_detections']:
@@ -415,7 +434,8 @@ class CrashDetectionPipeline:
                 )
                 cv2.putText(
                     frame,
-                    f"Crash Prob: {result['crash_probability']:.2%}",
+                    f"Crash Prob: {result['crash_probability']:.2%}" if result['time_to_collision'] is None
+                    else f"Collision in {result['time_to_collision']:.1f}s",
                     (10, 70),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,

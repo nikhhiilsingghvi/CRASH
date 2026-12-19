@@ -1,0 +1,39 @@
+# Build the image first: docker build -f deployment/Dockerfile -t crash-inference:latest .
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crash-inference
+spec:
+  replicas: 1 # one pod per camera: tracker state lives in the process
+  selector:
+    matchLabels: { app: crash-inference }
+  template:
+    metadata:
+      labels: { app: crash-inference }
+    spec:
+      containers:
+        - name: api
+          image: crash-inference:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 20
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          resources:
+            limits:
+              nvidia.com/gpu: 1 # needs the NVIDIA device plugin; remove to run on CPU
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: crash-inference
+spec:
+  selector: { app: crash-inference }
+  ports:
+    - port: 8000
+      targetPort: 8000

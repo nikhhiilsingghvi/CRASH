@@ -12,7 +12,6 @@ services:
     restart: unless-stopped
     ports:
       - "8000:8000" # FastAPI Inference API
-      - "8001:8001" # Prometheus Metrics Pipeline
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
       - MODEL_PATH=/app/checkpoints/fusion/model.onnx

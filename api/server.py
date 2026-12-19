@@ -151,7 +151,7 @@ async def predict(request: PredictionRequest):
         
         # Process frame
         with INFERENCE_LATENCY.time():
-            result = pipeline.process_frame(frame)
+            result = pipeline.process_frame(frame, request.timestamp)
         
         # Update metrics
         PREDICTION_COUNT.inc()

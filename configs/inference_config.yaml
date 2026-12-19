@@ -86,6 +86,9 @@ cloud:
 
 # Alert Configuration
 alerts:
+  # Warn when two tracked road users would collide within this many seconds
+  ttc_warning_seconds: 5.0
+  
   # Thresholds
   thresholds:
     critical: 0.9
