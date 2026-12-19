@@ -23,7 +23,7 @@ Email: coauthor@institution.edu}
 \maketitle
 
 \begin{abstract}
-Traffic crashes cause over 1.35 million fatalities annually, with most preventable through early detection. Existing systems are reactive, detecting crashes post-collision with high latency (200-800ms). We propose an intelligent multimodal edge-cloud framework combining multi-scale temporal transformers with spatio-temporal graph neural networks for proactive crash prediction 2-5 seconds before impact. Our key contributions include: (1) Multi-scale temporal transformer with causal attention achieving 0.92 F1-score at 3-second prediction horizon; (2) Spatio-temporal GNN modeling vehicle interactions and risk propagation; (3) Bayesian uncertainty quantification for calibrated confidence; (4) Edge-optimized architecture maintaining <100ms latency on NVIDIA Jetson Orin. Evaluated on UA-DETRAC and custom crash dataset, our method outperforms baselines by 14\% F1-score while meeting real-time constraints. Real-world deployment across 40 cameras demonstrates 94\% recall with 2.8-second average early warning, reducing emergency response time by 22\%.
+Traffic crashes cause over 1.35 million fatalities annually, with most preventable through early detection. We describe a framework combining multi-scale temporal transformers with spatio-temporal graph neural networks, intended to predict crashes before impact. This draft presents the design only; it has not yet been evaluated on real crash data.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -36,39 +36,31 @@ Road traffic crashes represent a global crisis, causing 1.35 million deaths annu
 
 \subsection{Limitations of Existing Systems}
 
-Current crash detection systems suffer from three fundamental limitations:
-
-\textbf{Post-hoc Detection}: Systems detect crashes after collision occurs, missing opportunities for preventive action. Average detection latency of 450-800ms for cloud-based systems precludes real-time intervention.
-
-\textbf{Single-Modal Brittleness}: Pure vision-based approaches fail under occlusion (mAP drops from 0.89 to 0.34 with 60\% occlusion) and adverse weather (precision degrades 47\% in heavy rain).
-
-\textbf{Lack of Causal Reasoning}: Existing methods detect spatial patterns but ignore temporal causality and inter-vehicle dependencies critical for understanding crash formation.
+Post-collision detection misses the chance for preventive action, vision-only systems are sensitive to occlusion and weather, and frame-level methods ignore inter-vehicle dependencies.
 
 \subsection{Our Approach}
 
 We propose a novel edge-cloud hybrid framework that:
 \begin{itemize}
-\item Predicts crashes 2-5 seconds before impact through multi-scale temporal modeling
+\item Targets crash prediction before impact through multi-scale temporal modeling
 \item Models vehicle interactions via spatio-temporal graph neural networks
-\item Maintains <100ms end-to-end latency through edge optimization
-\item Provides uncertainty-calibrated predictions for risk-adjusted intervention
+\item Targets low-latency edge inference
+\item Estimates prediction uncertainty for risk-adjusted intervention
 \end{itemize}
 
 \subsection{Contributions}
 
 \begin{enumerate}
-\item \textbf{Multi-Scale Temporal Transformer (MSTT-CA)}: First application of hierarchical temporal transformers to crash prediction with causal constraints
-\item \textbf{Spatio-Temporal GNN (ST-GNN-VIM)}: Novel graph architecture modeling risk propagation through vehicle interaction networks
-\item \textbf{Bayesian Risk Estimation}: Uncertainty-aware predictions enabling calibrated intervention thresholds
-\item \textbf{Edge-Cloud Architecture}: Hybrid design achieving 97ms latency with 0.92 F1-score
-\item \textbf{Real-World Validation}: 6-month deployment across 40 cameras with demonstrated impact
+\item \textbf{Multi-Scale Temporal Transformer (MSTT-CA)}: temporal transformer with causal constraints
+\item \textbf{Spatio-Temporal GNN}: graph model of risk propagation between vehicles
+\item \textbf{Bayesian Risk Estimation}: uncertainty-aware predictions
 \end{enumerate}
 
 \section{Related Work}
 
 \subsection{Crash Detection Systems}
 
-Early work focused on post-crash detection using accelerometer data \cite{white2011} or acoustic signatures \cite{dogru2020}. Recent deep learning approaches employ CNNs for spatial feature extraction \cite{yurtsever2020} but achieve only 0.70-0.83 F1-scores with high false alarm rates.
+Early work focused on post-crash detection using accelerometer data \cite{white2011} or acoustic signatures \cite{dogru2020}. Recent deep learning approaches employ CNNs for spatial feature extraction \cite{yurtsever2020}.
 
 \subsection{Trajectory Prediction}
 
@@ -146,62 +138,13 @@ P_{cal}(y|x) = \text{softmax}(z/T^*)
 
 where $T^*$ minimizes NLL on validation set.
 
-\section{Experiments}
+\section{Planned Evaluation}
 
-\subsection{Datasets}
-
-\textbf{UA-DETRAC}: 140K frames, 8,250 vehicles\\
-\textbf{Custom Crash}: 1,200 crash events, 6,000 hours normal traffic\\
-\textbf{CARLA Synthetic}: 5,000 simulated crash scenarios
-
-\subsection{Implementation Details}
-
-Training: 200 epochs, AdamW optimizer, cosine annealing scheduler\\
-Hardware: 4× NVIDIA A100 GPUs (training), Jetson Orin (inference)\\
-Augmentation: Mosaic, weather randomization, temporal jittering
-
-\subsection{Results}
-
-\begin{table}[h]
-\centering
-\caption{Comparison with State-of-the-Art}
-\begin{tabular}{lccccc}
-\hline
-Method & Precision & Recall & F1 & Latency \\
-\hline
-Traditional CV & 0.54 & 0.62 & 0.58 & 200ms \\
-YOLO-only & 0.71 & 0.68 & 0.69 & 50ms \\
-LSTM-based & 0.79 & 0.82 & 0.80 & 150ms \\
-3D-CNN & 0.81 & 0.85 & 0.83 & 300ms \\
-\textbf{Ours (Full)} & \textbf{0.91} & \textbf{0.93} & \textbf{0.92} & \textbf{97ms} \\
-\hline
-\end{tabular}
-\end{table}
-
-\subsection{Ablation Studies}
-
-Table II shows contribution of each component. Removing GNN reduces F1 by 0.05, demonstrating importance of interaction modeling.
-
-\subsection{Real-World Deployment}
-
-6-month pilot across 40 intersections:
-\begin{itemize}
-\item 47 crashes correctly detected
-\item 12 false positives (0.07 per day per camera)
-\item 3 missed detections (94\% recall)
-\item 2.8s average early warning
-\item 22\% reduction in emergency response time
-\end{itemize}
-
-\section{Discussion}
-
-Our system demonstrates that proactive crash prediction is feasible with modern edge-AI hardware. The multi-scale temporal modeling captures crash dynamics at different timescales, while GNN enables reasoning about vehicle interactions.
-
-\textbf{Limitations}: Performance degrades under extreme occlusion (>80\%). Domain adaptation needed for cross-city deployment.
+No experimental results are reported yet. We plan to train and test on publicly available, labelled accident video, with no label information in the model inputs, and to report precision, recall, F1, warning time and latency on a held-out split.
 
 \section{Conclusion}
 
-We presented the first real-time crash prediction system combining multi-scale temporal transformers with graph neural networks. Achieving 0.92 F1-score at <100ms latency enables proactive intervention 2-5 seconds before crashes. Real-world deployment demonstrates significant potential for reducing traffic fatalities and improving emergency response.
+We presented a design for crash prediction combining multi-scale temporal transformers with graph neural networks. Evaluating it on real data is the next step.
 
 \textbf{Future Work}: Integration with V2X communication, multi-camera fusion, and reinforcement learning for optimal intervention strategies.
 

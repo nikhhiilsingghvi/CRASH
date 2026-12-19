@@ -7,9 +7,8 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-red.svg)](https://pytorch.org/)
 [![CUDA](https://img.shields.io/badge/CUDA-11.8+-green.svg)](https://developer.nvidia.com/cuda-downloads)
 [![Docker](https://img.shields.io/badge/Docker-20.10+-blue.svg)](https://www.docker.com/)
-[![Status](https://img.shields.io/badge/Status-Production%20Ready-brightgreen.svg)]()
 
-**Real-time crash detection & pre-crash prediction at < 100 ms latency using Multi-Scale Temporal Transformers + Graph Neural Networks, optimised for NVIDIA Jetson edge devices.**
+**Research prototype for crash detection and pre-crash prediction using Multi-Scale Temporal Transformers and Graph Neural Networks.**
 
 [📄 Paper](#citation) • [📦 Datasets](#datasets) • [⚡ Quick Start](#quick-start) • [🏗️ Architecture](#architecture) • [📊 Results](#performance-metrics)
 
@@ -19,14 +18,13 @@
 
 ## 📌 Overview
 
-This system predicts vehicular crashes **2–5 seconds before impact** by fusing multi-camera video, audio, and telemetry streams through a novel edge-cloud hybrid pipeline:
+The goal is to warn of vehicle crashes before impact. Accuracy, warning time and latency have **not been measured yet**.
 
-- 🎯 **92% F1-Score** with 91% Precision and 93% Recall  
-- ⚡ **< 100 ms end-to-end latency** (21 ms edge + 63 ms cloud)  
-- 🔮 **Pre-crash prediction** 2.8 s before impact on average  
-- 🧠 **Explainable AI** via attention visualisation & Bayesian uncertainty  
-- 📡 **RTSP stream** + video file inference support  
-- 🐳 **Docker / Kubernetes** production deployment  
+- YOLOv8 detection with ByteTrack tracking
+- Time-to-collision warning (image-plane estimate)
+- Monte Carlo Dropout uncertainty
+- RTSP stream and video file input
+- Docker and Kubernetes files (not tested on a cluster)
 
 ---
 
@@ -215,38 +213,7 @@ Services available after deployment:
 
 ## 📊 Performance Metrics
 
-### Main Results
-
-| Metric | Value |
-|--------|-------|
-| **F1-Score** | **0.92** |
-| Precision | 0.91 |
-| Recall | 0.93 |
-| AUROC | 0.97 |
-| End-to-End Latency | 97 ms |
-| Edge Latency (Jetson) | 21 ms |
-| Cloud Latency | 63 ms |
-| Time-to-Detect (before crash) | 2.8 s |
-| False Alarm Rate | 0.07 / day / camera |
-
-### Comparison with Baselines
-
-| Method | F1-Score | Latency |
-|--------|----------|---------|
-| Traditional CV | 0.58 | 200+ ms |
-| YOLO-only | 0.69 | 45 ms |
-| LSTM-based | 0.80 | 150 ms |
-| 3D-CNN | 0.83 | 220 ms |
-| **Ours (MSTT-CA + ST-GNN)** | **0.92** | **97 ms** |
-
-### Pretrained Model Zoo
-
-| Model | F1 | Latency | Size |
-|-------|-----|---------|------|
-| YOLOv8-small (TensorRT) | — | 12 ms | 22 MB |
-| MSTT-CA (Crash Predictor) | 0.92 | 35 ms | 45 MB |
-| ST-GNN (Interaction) | 0.87 | 18 ms | 12 MB |
-| Full Pipeline (INT8) | 0.92 | 97 ms | 85 MB |
+Not yet measured. No accuracy, latency or warning-time figures are claimed until an evaluation on real, labelled video can be reproduced from this repo.
 
 ---
 
@@ -335,8 +302,9 @@ curl http://localhost:8000/metrics
 - [x] Multi-Scale Temporal Transformer (MSTT-CA)  
 - [x] Spatio-Temporal GNN (ST-GNN) for interaction modelling  
 - [x] Bayesian uncertainty quantification  
-- [x] Edge optimisation & TensorRT INT8 deployment  
-- [x] Docker/Kubernetes production stack  
+- [ ] Edge optimisation & TensorRT INT8 deployment  
+- [ ] Evaluation on real crash video  
+- [x] Docker/Kubernetes files  
 - [x] FastAPI REST server with Prometheus metrics  
 - [ ] CCD + CARLA synthetic data integration  
 - [ ] V2X (Vehicle-to-Everything) communication  
@@ -346,12 +314,11 @@ curl http://localhost:8000/metrics
 
 ---
 
-## 🔬 Research Contributions
+## 🔬 Components
 
-1. **MSTT-CA** — First hierarchical multi-scale causal transformer for traffic crash prediction with adaptive window fusion.  
-2. **ST-GNN-VIM** — Vehicle Interaction Model using graph attention with temporal GRU dynamics.  
-3. **Bayesian Risk Scoring** — Monte Carlo Dropout + temperature scaling for calibrated uncertainty.  
-4. **Edge-Cloud Architecture** — Risk-gated transmission achieving <100 ms end-to-end latency on Jetson hardware.  
+1. **MSTT-CA** — multi-scale causal transformer with adaptive window fusion.  
+2. **ST-GNN** — vehicle interaction model using graph attention and a temporal GRU.  
+3. **Bayesian risk scoring** — Monte Carlo Dropout with temperature scaling.  
 
 ---
 
