@@ -21,7 +21,7 @@ lap>=0.4.0                 # Linear assignment
 einops>=0.6.1
 
 # Data Processing
-numpy>=1.24.3
+numpy>=1.24.3,<2          # opencv-python 4.9 does not load with NumPy 2
 pandas>=2.0.3
 h5py>=3.9.0
 
