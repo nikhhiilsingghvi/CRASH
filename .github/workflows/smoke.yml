@@ -1,0 +1,32 @@
+name: Smoke test
+on: [push, workflow_dispatch]
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.10", cache: pip }
+      - name: Install (CPU build of torch)
+        run: |
+          pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          grep -vE '^(torch|torchvision|torchaudio|onnxruntime-gpu|jupyter|ipywidgets)\b' requirements.txt > requirements-ci.txt
+          pip install -r requirements-ci.txt onnxruntime
+      - run: python -m pytest tests -v
+      - name: Start the API and send it a frame
+        run: |
+          set -euo pipefail
+          python -m uvicorn api.server:app --port 8000 > server.log 2>&1 &
+          trap 'cat server.log' EXIT
+          curl -sf --retry 60 --retry-delay 3 --retry-all-errors http://localhost:8000/health
+          python -c 'import base64,json,cv2,numpy as np; print(json.dumps({"camera_id":"ci","frame_base64":base64.b64encode(cv2.imencode(".jpg",np.zeros((480,640,3),np.uint8))[1]).decode()}))' > frame.json
+          curl -sS --fail-with-body http://localhost:8000/predict -H 'Content-Type: application/json' -d @frame.json
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && npm run build
+        working-directory: dashboard
