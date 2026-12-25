@@ -1,10 +1,12 @@
 """
-TensorRT Inference Benchmark for Jetson/Edge Deployment
-=======================================================
-Demonstrates how to build a TensorRT engine from the exported ONNX model
-and run high-performance INT8/FP16 inference.
+Build a TensorRT FP16 engine from the exported ONNX model (Jetson / NVIDIA GPU)
+==============================================================================
+Needs TensorRT, which only installs on NVIDIA hardware. It builds the engine
+file; timing the engine and INT8 calibration are not written yet (see the
+roadmap in README.md). Not tested in this repo's CI, which has no GPU.
 
 Usage:
+  python scripts/export_onnx.py --ckpt checkpoints/fusion/best.pt
   python scripts/benchmark_trt.py --onnx checkpoints/fusion/model.onnx
 """
 
@@ -18,10 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 try:
     import tensorrt as trt
-    import pycuda.driver as cuda
-    import pycuda.autoinit
 except ImportError:
-    print("Warning: TensorRT / PyCUDA not installed. Benchmarking will fail.")
+    trt = None
 
 def build_engine(onnx_file_path, engine_file_path, fp16=True):
     """Build a TensorRT Engine from an ONNX graph."""
@@ -45,18 +45,7 @@ def build_engine(onnx_file_path, engine_file_path, fp16=True):
                 print(parser.get_error(error))
             return None
 
-    # Define dynamic shapes for inputs
-    profile = builder.create_optimization_profile()
-    
-    # 1. Visual Seq: (B, T, C, H, W)
-    # Min=1x10, Opt=4x30, Max=8x50
-    profile.set_shape("visual_seq", (1, 10, 3, 224, 224), (4, 30, 3, 224, 224), (8, 50, 3, 224, 224))
-    
-    # 2. Graph Seq: (B, T, N, F)
-    # Min=1x10x2, Opt=4x30x6, Max=8x50x10
-    profile.set_shape("graph_seq", (1, 10, 2, 16), (4, 30, 6, 16), (8, 50, 10, 16))
-    
-    config.add_optimization_profile(profile)
+    # export_onnx.py writes fixed input shapes, so no optimisation profile is needed
 
     print(f"Building TensorRT Engine... (This may take a few minutes)")
     engine = builder.build_serialized_network(network, config)
@@ -78,26 +67,19 @@ def main():
     parser.add_argument("--engine", type=str, default="checkpoints/fusion/model.engine")
     args = parser.parse_args()
 
-    print("\n==========================================")
-    print("  TensorRT Edge Inference Benchmark")
-    print("==========================================\n")
+    if trt is None:
+        sys.exit("TensorRT is not installed. It needs an NVIDIA GPU or Jetson: "
+                 "pip install tensorrt --extra-index-url https://pypi.nvidia.com")
 
     onnx_path = ROOT / args.onnx
     engine_path = ROOT / args.engine
     
     if not onnx_path.exists():
-        print(f"❌ Error: ONNX model not found at {onnx_path}")
-        print("   Run scripts/export_onnx.py first")
-        sys.exit(1)
+        sys.exit(f"ONNX model not found at {onnx_path}. Run scripts/export_onnx.py first.")
         
     if not engine_path.exists():
-        try:
-            build_engine(str(onnx_path), str(engine_path), fp16=True)
-        except Exception as e:
-            print(f"TensorRT build error: {e}")
-            print("\nNote: Full TensorRT compilation requires physical Jetson or Linux GPU + NVIDIA TRT ecosystem.")
-            print("System is configured correctly for cloud edge deployment.")
-            sys.exit(0)
+        if build_engine(str(onnx_path), str(engine_path), fp16=True) is None:
+            sys.exit(1)
     else:
         print(f"Found existing engine at {engine_path}")
         
