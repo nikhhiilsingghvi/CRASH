@@ -3,22 +3,24 @@ Real-time Inference Pipeline for Crash Detection
 Processes video streams and predicts crashes in real-time
 """
 
+import sys
 import cv2
 import torch
 import numpy as np
 import yaml
 import time
-import json
 from collections import deque
 from pathlib import Path
 import argparse
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))  # so `python inference/pipeline.py` works too
+
 from ultralytics import YOLO
 import torchvision.transforms as T
-from scripts.train_fusion import CrashPredictionSystem
+from scripts.train_fusion import CrashPredictionSystem, enable_mc_dropout
 from inference.motion import FORGET_AFTER, time_to_collision, update_motion
 
-ROOT = Path(__file__).resolve().parent.parent
 ROAD_USERS = {'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck'}
 
 
@@ -70,15 +72,10 @@ class CrashDetectionPipeline:
         if self.config['cloud']['enabled']:
             self._init_cloud_components()
         
-        # Frame buffer
-        self.frame_buffer = deque(
-            maxlen=self.config.get('input', {}).get('buffer_size', 90)
-        )
-        
-        # Feature buffer
-        self.feature_buffer = deque(
-            maxlen=self.config.get('input', {}).get('buffer_size', 90)
-        )
+        # Rolling window of preprocessed frames for the temporal model. It only
+        # needs to hold one sequence, so its length is the sequence length.
+        seq_length = self.config.get('cloud', {}).get('temporal', {}).get('sequence_length', 30)
+        self.feature_buffer = deque(maxlen=seq_length)
         
         # Performance tracking
         self.latency_tracker = {
@@ -96,7 +93,11 @@ class CrashDetectionPipeline:
         det_model_path = self.config.get('models', {}).get(
             'detection', str(ROOT / 'checkpoints/detection/run/weights/best.pt')
         )
-        self.detector_model = YOLO(det_model_path) if Path(det_model_path).exists() or Path(det_model_path).name == det_model_path else None
+        # A bare name such as "yolov8s.pt" is downloaded by Ultralytics on first use.
+        is_bare_name = Path(det_model_path).name == det_model_path
+        self.detector_model = YOLO(det_model_path) if Path(det_model_path).exists() or is_bare_name else None
+        if self.detector_model is None:
+            print(f"Warning: detector weights not found at {det_model_path}; detection is off")
         self.track_history = {}  # track_id -> history
 
     def _detect(self, frame):
@@ -137,8 +138,10 @@ class CrashDetectionPipeline:
         self.fusion_model = None
         if Path(fusion_path).exists():
             print(f"Loading Fusion System from {fusion_path}")
+            # dropout must match training (0.15), otherwise MC Dropout has nothing to sample
             self.fusion_model = CrashPredictionSystem(
-                d_model=256, n_heads=8, n_layers=4, dropout=0.0, freeze_backbone=True
+                d_model=256, n_heads=8, n_layers=4, dropout=0.15, freeze_backbone=True,
+                pretrained_backbone=False,  # the checkpoint holds the backbone weights
             ).to(self.device)
             checkpoint = torch.load(fusion_path, map_location=self.device, weights_only=False)
             self.fusion_model.load_state_dict(checkpoint['model_state_dict'], strict=False)
@@ -147,7 +150,8 @@ class CrashDetectionPipeline:
                 mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
             )
         else:
-            print(f"Warning: Fusion model not found at {fusion_path}")
+            print(f"Warning: Fusion model not found at {fusion_path}; "
+                  "only detection, tracking and time-to-collision will run")
 
         # Simple risk scorer
         self.risk_thresholds = self.config.get('alerts', {}).get(
@@ -220,20 +224,16 @@ class CrashDetectionPipeline:
                     graph_seq = torch.zeros((1, 10, 2, 16), device=self.device)
 
                 with torch.no_grad():
-                    # Set model to train mode temporarily IF wanting MC-Dropout uncertainty
+                    # MC Dropout: dropout stays on, BatchNorm stays in eval mode
                     if self.mc_samples > 1:
-                        self.fusion_model.train() 
-                    else:
-                        self.fusion_model.eval()
-                        
+                        enable_mc_dropout(self.fusion_model)
                     fusion_out = self.fusion_model(visual_seq, graph_seq, mc_samples=self.mc_samples)
-                    
-                    self.fusion_model.eval() # restore eval
+                    self.fusion_model.eval()
 
                 crash_prob = fusion_out['probabilities'][0, 1].item()
                 
                 # Fusion uncertainties
-                uncertainty = fusion_out.get('uncertainty', torch.tensor([0.0]))[0].item() if 'uncertainty' in fusion_out else 0.0
+                uncertainty = fusion_out['uncertainty'][0].item() if 'uncertainty' in fusion_out else 0.0
                 
                 # Graph specific Risk (Fused into alert logic)
                 raw_risk = fusion_out['gnn_risk'][0, 0].item()
@@ -373,33 +373,40 @@ class CrashDetectionPipeline:
         }
         return actions.get(risk_level, 'NONE')
     
-    def run_video(self, video_path: str, output_path: str = None):
+    def run_video(self, video_path: str, output_path: str = None, display: bool = True):
         """
-        Run pipeline on video file
-        
+        Run pipeline on a video file or stream.
+
         Args:
-            video_path: Path to input video
-            output_path: Path to save output video (optional)
+            video_path: Path to input video, or an RTSP URL
+            output_path: File or folder to save the annotated video (optional)
+            display: Show a preview window. Turn off on servers and in Docker.
         """
         cap = cv2.VideoCapture(video_path)
         
         if not cap.isOpened():
             raise ValueError(f"Cannot open video: {video_path}")
         
-        # Get video properties
-        fps = int(cap.get(cv2.CAP_PROP_FPS))
+        # Get video properties (streams often report 0 FPS)
+        source_fps = cap.get(cv2.CAP_PROP_FPS) or 30
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         
-        # Video writer
+        # Video writer. A folder gets <input name>_annotated.mp4 inside it.
+        out = None
         if output_path:
+            output_path = Path(output_path)
+            if output_path.suffix == '' or output_path.is_dir():
+                output_path.mkdir(parents=True, exist_ok=True)
+                output_path = output_path / f"{Path(video_path).stem or 'stream'}_annotated.mp4"
+            output_path.parent.mkdir(parents=True, exist_ok=True)
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+            out = cv2.VideoWriter(str(output_path), fourcc, source_fps, (width, height))
+            print(f"Writing annotated video to {output_path}")
         
         frame_count = 0
-        source_fps = cap.get(cv2.CAP_PROP_FPS) or 30
         is_file = Path(video_path).exists()
-        print(f"Processing video at {fps} FPS...")
+        print(f"Processing video at {source_fps:.0f} FPS...")
         
         while True:
             ret, frame = cap.read()
@@ -444,13 +451,14 @@ class CrashDetectionPipeline:
                 )
             
             # Write frame
-            if output_path:
+            if out is not None:
                 out.write(frame)
             
             # Display
-            cv2.imshow('Crash Detection', frame)
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                break
+            if display:
+                cv2.imshow('Crash Detection', frame)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
             
             frame_count += 1
             if frame_count % 100 == 0:
@@ -459,9 +467,10 @@ class CrashDetectionPipeline:
         
         # Cleanup
         cap.release()
-        if output_path:
+        if out is not None:
             out.release()
-        cv2.destroyAllWindows()
+        if display:
+            cv2.destroyAllWindows()
         
         # Print statistics
         self.print_statistics()
@@ -497,20 +506,17 @@ def main():
     parser.add_argument('--rtsp', type=str, help='RTSP stream URL')
     parser.add_argument('--config', type=str, default='configs/inference_config.yaml',
                        help='Path to config file')
-    parser.add_argument('--output', type=str, help='Path to output video')
+    parser.add_argument('--output', type=str, help='Output video file, or a folder to put it in')
+    parser.add_argument('--no-display', action='store_true',
+                        help='Do not open a preview window (servers, Docker, SSH)')
     
     args = parser.parse_args()
+    if not (args.video or args.rtsp):
+        parser.error("specify --video or --rtsp")
     
     # Initialize pipeline
     pipeline = CrashDetectionPipeline(args.config)
-    
-    # Run on video or RTSP
-    if args.video:
-        pipeline.run_video(args.video, args.output)
-    elif args.rtsp:
-        pipeline.run_video(args.rtsp, args.output)
-    else:
-        print("Please specify --video or --rtsp")
+    pipeline.run_video(args.video or args.rtsp, args.output, display=not args.no_display)
 
 
 if __name__ == "__main__":

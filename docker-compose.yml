@@ -3,7 +3,7 @@
 
 
 services:
-  # 1. AI Inference Engine (PyTorch / TensorRT)
+  # 1. AI Inference Engine (PyTorch; runs on CPU if no GPU is reserved)
   crash_inference:
     build: 
       context: .
@@ -14,9 +14,10 @@ services:
       - "8000:8000" # FastAPI Inference API
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
-      - MODEL_PATH=/app/checkpoints/fusion/model.onnx
-      - BATCH_SIZE=4
-      - USE_TENSORRT=1
+      # Weights go in ./checkpoints (mounted below); see configs/inference_config.yaml
+      - CRASH_CONFIG=/app/configs/inference_config.yaml
+      # Source for /video_feed: a camera index, video file or RTSP URL
+      - CRASH_VIDEO_SOURCE=0
     volumes:
       - ./checkpoints:/app/checkpoints
       - ./data:/app/data

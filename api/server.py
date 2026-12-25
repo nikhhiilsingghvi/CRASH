@@ -3,7 +3,10 @@ FastAPI Server for Crash Detection System
 Provides REST API endpoints for inference and monitoring
 """
 
+import os
 import sys
+import asyncio
+import threading
 from pathlib import Path
 
 # Add project root to path
@@ -17,15 +20,12 @@ import uvicorn
 import cv2
 import numpy as np
 import base64
-import torch
 import yaml
 from typing import Optional, List
 import time
 from prometheus_client import Counter, Histogram, Gauge, generate_latest
 from fastapi.responses import Response, StreamingResponse
 
-from models.temporal.mstt_transformer import MSTT_CA
-from scripts.train_st_gnn import SimpleSTGNN
 from inference.pipeline import CrashDetectionPipeline
 
 # Initialize FastAPI
@@ -51,12 +51,21 @@ INFERENCE_LATENCY = Histogram('crash_api_inference_latency', 'Inference latency'
 CRASH_PROBABILITY = Gauge('crash_api_probability', 'Current crash probability')
 CRASH_UNCERTAINTY = Gauge('crash_api_uncertainty', 'Current crash mathematical uncertainty')
 
-# Load configuration
-with open('configs/inference_config.yaml', 'r') as f:
+# Load configuration (CRASH_CONFIG overrides the default path)
+CONFIG_PATH = os.environ.get('CRASH_CONFIG', str(ROOT / 'configs' / 'inference_config.yaml'))
+with open(CONFIG_PATH, 'r') as f:
     config = yaml.safe_load(f)
 
-# Initialize pipeline
-pipeline = CrashDetectionPipeline('configs/inference_config.yaml')
+# One pipeline for the whole server. Its ByteTrack and motion state are shared,
+# so run one server process per camera; camera_id is only echoed back.
+pipeline = CrashDetectionPipeline(CONFIG_PATH)
+# The tracker keeps state between frames, so frames go through one at a time.
+pipeline_lock = threading.Lock()
+
+
+def run_pipeline(frame, timestamp=None):
+    with pipeline_lock:
+        return pipeline.process_frame(frame, timestamp)
 
 
 # Request/Response Models
@@ -142,7 +151,10 @@ async def predict(request: PredictionRequest):
         start = time.time()
         
         # Decode frame
-        frame_bytes = base64.b64decode(request.frame_base64)
+        try:
+            frame_bytes = base64.b64decode(request.frame_base64, validate=True)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="frame_base64 is not valid base64")
         frame_array = np.frombuffer(frame_bytes, dtype=np.uint8)
         frame = cv2.imdecode(frame_array, cv2.IMREAD_COLOR)
         
@@ -151,7 +163,8 @@ async def predict(request: PredictionRequest):
         
         # Process frame
         with INFERENCE_LATENCY.time():
-            result = pipeline.process_frame(frame, request.timestamp)
+            # model work blocks, so it runs in a thread and the server stays responsive
+            result = await asyncio.to_thread(run_pipeline, frame, request.timestamp)
         
         # Update metrics
         PREDICTION_COUNT.inc()
@@ -185,6 +198,8 @@ async def predict(request: PredictionRequest):
         
         return response
         
+    except HTTPException:
+        raise  # keep 4xx errors such as a bad frame as they are
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -213,7 +228,7 @@ async def predict_batch(files: List[UploadFile] = File(...)):
                 continue
             
             # Process
-            result = pipeline.process_frame(frame)
+            result = await asyncio.to_thread(run_pipeline, frame)
             
             results.append({
                 'filename': file.filename,
@@ -231,77 +246,67 @@ async def predict_batch(files: List[UploadFile] = File(...)):
     return {"results": results, "total": len(results)}
 
 
-async def generate_frames(camera_id: str = "CAM_01"):
-    """
-    Generator function that yields JPEG frames from a video source.
-    Currently streams a default video or camera, running it through the pipeline.
-    """
-    # Open default camera or a sample video file
-    cap = cv2.VideoCapture(0) # Change to video file path if needed
-    
-    # Try to set MJPG format for webcams if possible
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
-    
-    while True:
-        success, frame = cap.read()
-        if not success:
-            # If video ends, loop or break. Here we just wait and retry for webcams.
-            time.sleep(0.1)
-            continue
-            
-        # Optional: run through pipeline to get bounding boxes
-        # This will slow down the stream depending on GPU/CPU 
-        try:
-            result = pipeline.process_frame(frame)
-            # Update metrics automatically
-            CRASH_PROBABILITY.set(result['crash_probability'])
-            PREDICTION_COUNT.inc()
-            CRASH_UNCERTAINTY.set(result.get('uncertainty', 0.0))
-            if result.get('alert'):
-                CRASH_ALERTS.inc()
-                
-            # Draw detections (basic implementation)
-            for det in result['detections']:
-                bbox = det['bbox']
-                # Basic drawing - convert tensor/array back to int coords
-                if hasattr(bbox, 'cpu'):
-                    bbox = bbox.cpu().numpy()
-                x1, y1, x2, y2 = map(int, bbox[:4])
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
-                cv2.putText(frame, f"{det['class']} {det['confidence']:.2f}", 
-                           (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-                           
-            # Draw risk level and uncertainty
-            uncertainty_text = f" (Unc: {result.get('uncertainty', 0.0):.2f})" if 'uncertainty' in result else ""
-            cv2.putText(frame, f"Risk: {result['risk_level']} ({result['crash_probability']:.2%}){uncertainty_text}", 
-                       (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, 
-                       (0, 0, 255) if result['crash_probability'] > 0.7 else (0, 255, 0), 2)
-        except Exception as e:
-            print(f"Pipeline error in stream: {e}")
-            pass
+def _annotate(frame, result):
+    """Draw boxes (x, y, w, h) and the current risk on a frame."""
+    for det in result['detections']:
+        x, y, w, h = map(int, det['bbox'][:4])
+        cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 0, 255), 2)
+        cv2.putText(frame, f"{det['class']} {det['confidence']:.2f}",
+                    (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+    uncertainty_text = f" (Unc: {result['uncertainty']:.2f})" if 'uncertainty' in result else ""
+    ttc = result.get('time_to_collision')
+    ttc_text = f" TTC {ttc:.1f}s" if ttc is not None else ""
+    cv2.putText(frame, f"Risk: {result['risk_level']} ({result['crash_probability']:.2%}){uncertainty_text}{ttc_text}",
+                (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1,
+                (0, 0, 255) if result['risk_level'] in ('high', 'critical') else (0, 255, 0), 2)
+    return frame
 
-        # Encode frame to JPEG
-        ret, buffer = cv2.imencode('.jpg', frame)
-        if not ret:
-            continue
-            
-        frame_bytes = buffer.tobytes()
-        
-        # Yield in MJPEG format
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-               
-        # Control framerate
-        time.sleep(0.05) 
+
+def _next_jpeg(cap):
+    """Read, run and encode one frame. Blocking, so it runs in a worker thread."""
+    success, frame = cap.read()
+    if not success:
+        return None
+    try:
+        result = run_pipeline(frame)
+        CRASH_PROBABILITY.set(result['crash_probability'])
+        PREDICTION_COUNT.inc()
+        CRASH_UNCERTAINTY.set(result.get('uncertainty', 0.0))
+        if result.get('alert'):
+            CRASH_ALERTS.inc()
+        frame = _annotate(frame, result)
+    except Exception as e:
+        print(f"Pipeline error in stream: {e}")
+    ok, buffer = cv2.imencode('.jpg', frame)
+    return buffer.tobytes() if ok else None
+
+
+async def generate_frames(source):
+    """Yield MJPEG parts from a camera index, file or RTSP URL."""
+    cap = cv2.VideoCapture(source)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
+    try:
+        while True:
+            # cv2 and the model block, so keep them off the event loop
+            frame_bytes = await asyncio.to_thread(_next_jpeg, cap)
+            if frame_bytes is None:
+                await asyncio.sleep(0.1)  # camera not ready, or the file ended
+                continue
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+            await asyncio.sleep(0.05)
+    finally:
+        cap.release()
 
 
 @app.get("/video_feed")
-async def video_feed(camera_id: str = "CAM_01"):
+async def video_feed(source: str = os.environ.get('CRASH_VIDEO_SOURCE', '0')):
     """
-    MJPEG streaming endpoint for live video feed
+    MJPEG stream of the annotated video. `source` is a webcam index ("0"),
+    a video file path or an RTSP URL; CRASH_VIDEO_SOURCE sets the default.
     """
     return StreamingResponse(
-        generate_frames(camera_id), 
+        generate_frames(int(source) if source.isdigit() else source),
         media_type="multipart/x-mixed-replace; boundary=frame"
     )
 
@@ -312,7 +317,7 @@ async def get_metrics():
         total_predictions=int(PREDICTION_COUNT._value.get()),
         total_alerts=int(CRASH_ALERTS._value.get()),
         avg_latency_ms=np.mean(pipeline.latency_tracker['total']) if pipeline.latency_tracker['total'] else 0.0,
-        avg_crash_probability=CRASH_PROBABILITY._value.get(),
+        avg_crash_probability=CRASH_PROBABILITY._value.get(),  # latest value (gauge)
         avg_uncertainty=CRASH_UNCERTAINTY._value.get()
     )
 
@@ -392,11 +397,16 @@ async def get_config():
 
 def main():
     """Run the API server"""
+    import argparse
+    parser = argparse.ArgumentParser(description="Crash Detection API")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
     uvicorn.run(
         app,
-        host="0.0.0.0",
-        port=8000,
-        workers=1  # Single worker for GPU compatibility
+        host=args.host,
+        port=args.port,
+        workers=1  # one worker: the model and tracker state live in this process
     )
 
 
