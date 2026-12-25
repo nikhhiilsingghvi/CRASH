@@ -4,8 +4,7 @@
         "scripts",
         "api",
         "inference",
-        "training",
-        "deployment"
+        "tests"
     ],
     "exclude": [
         "Datasets",

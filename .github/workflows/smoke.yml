@@ -13,7 +13,9 @@ jobs:
           pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
           grep -vE '^(torch|torchvision|torchaudio|onnxruntime-gpu|jupyter|ipywidgets)\b' requirements.txt > requirements-ci.txt
           pip install -r requirements-ci.txt onnxruntime
-      - run: python -m pytest tests -v
+      - run: python -m pytest -v
+      - name: Export the fusion model to ONNX and compare it with PyTorch
+        run: python scripts/export_onnx.py --random-weights --output /tmp/model.onnx
       - name: Start the API and send it a frame
         run: |
           set -euo pipefail
