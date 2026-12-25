@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 """
-Comprehensive Testing Framework for Crash Detection System
-Tests various crash scenarios and generates detailed metrics
+Video-level evaluation of the crash detection pipeline.
+
+Runs the pipeline over labelled clips (a JSON list made by
+scripts/make_eval_list.py) and reports precision, recall, F1, how early the
+first alert came before the crash frame, and latency. A clip counts as
+"crash detected" at the first frame that raises an alert, whether from the
+fusion model or the time-to-collision rule.
+
+Usage:
+  python scripts/evaluate_videos.py --config configs/inference_config.yaml \
+      --test-data data/eval_ccd.json --output results/eval
 """
 
 import cv2
@@ -84,7 +93,8 @@ class CrashScenarioTester:
         # Ground truth data
         crash_frame = ground_truth.get('crash_frame', None)
         crash_occurred = ground_truth.get('crash_occurred', False)
-        crash_timestamp = crash_frame / fps if crash_frame else None
+        fps = fps or 30
+        crash_timestamp = crash_frame / fps if crash_frame is not None else None
         
         # Predictions storage
         predictions = []
@@ -92,15 +102,20 @@ class CrashScenarioTester:
         crash_detected = False
         detection_frame = None
         
-        import random
+        # Each clip starts with an empty tracker and buffer
+        self.pipeline.track_history.clear()
+        self.pipeline.feature_buffer.clear()
+        if self.pipeline.detector_model is not None and getattr(self.pipeline.detector_model, 'predictor', None):
+            self.pipeline.detector_model.predictor = None  # resets ByteTrack IDs
+
         # Process each frame
         for frame_idx in tqdm(range(total_frames), desc=f"Processing {scenario_name}"):
             ret, frame = cap.read()
             if not ret:
                 break
             
-            # Run valid ML inference
-            result = self.pipeline.process_frame(frame)
+            # Use the frame's own time, since a file is read faster than real time
+            result = self.pipeline.process_frame(frame, timestamp=frame_idx / fps)
             
             # Store prediction
             crash_prob = result['crash_probability']
@@ -115,15 +130,15 @@ class CrashScenarioTester:
                 'latency_ms': result['latency']['total']
             })
             
-            # Check if crash detected
-            if not crash_detected and crash_prob > 0.7:  # Detection threshold
+            # The first alert (fusion model or time-to-collision) counts as a detection
+            if not crash_detected and result['alert'] is not None:
                 crash_detected = True
                 detection_frame = frame_idx
         
         cap.release()
         
         # Compute metrics
-        detection_timestamp = detection_frame / fps if detection_frame else None
+        detection_timestamp = detection_frame / fps if detection_frame is not None else None
         
         # Time to detect (if crash actually occurred)
         time_to_detect = None
@@ -187,8 +202,7 @@ class CrashScenarioTester:
                 test_sample['name']
             )
             
-            if scenario_type in scenario_types:
-                scenario_types[scenario_type].append(result)
+            scenario_types.setdefault(scenario_type, []).append(result)
             
             self.test_results['scenarios'].append(result)
         
