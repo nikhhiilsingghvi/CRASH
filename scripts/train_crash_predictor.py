@@ -176,7 +176,7 @@ def train_one_epoch(model, loader, criterion, optimizer, scaler, device, epoch):
 
         optimizer.zero_grad()
 
-        with autocast('cuda'):
+        with autocast(device.type, enabled=device.type == 'cuda'):
             output = model(frames)
             logits = output["logits"]
             loss = criterion(logits, labels)
@@ -323,7 +323,7 @@ def main():
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=args.epochs, eta_min=1e-6
     )
-    scaler = GradScaler('cuda')
+    scaler = GradScaler(device.type, enabled=device.type == 'cuda')
 
     # ── Checkpointing ─────────────────────────────────────────────────────
     ckpt_dir = ROOT / "checkpoints" / "crash_predictor"

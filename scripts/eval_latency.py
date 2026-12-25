@@ -10,9 +10,11 @@ from scripts.train_fusion import CrashPredictionSystem
 
 def main():
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-    model = CrashPredictionSystem(freeze_backbone=True).to(device)
+    model = CrashPredictionSystem(freeze_backbone=True, pretrained_backbone=False).to(device)
     
     ckpt_path = ROOT / "checkpoints" / "fusion" / "best.pt"
+    if not ckpt_path.exists():
+        sys.exit(f"No checkpoint at {ckpt_path}. Train with scripts/train_fusion.py first.")
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
@@ -26,15 +28,17 @@ def main():
         for _ in range(10):
             model(vis, graph, mc_samples=1)
             
+    sync = torch.cuda.synchronize if device.type == 'cuda' else (lambda: None)
     latencies = []
     with torch.no_grad():
         for _ in range(50):
-            torch.cuda.synchronize()
+            sync()
             t0 = time.perf_counter()
             model(vis, graph, mc_samples=1) # Single pass for latency measurement
-            torch.cuda.synchronize()
+            sync()
             latencies.append((time.perf_counter() - t0) * 1000)
             
+    print(f"Device      : {device}  (input: 1 x 40 frames, 6 vehicles)")
     print(f"Mean Latency: {np.mean(latencies):.2f} ms")
     print(f"95th Pctl   : {np.percentile(latencies, 95):.2f} ms")
 

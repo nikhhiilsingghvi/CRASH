@@ -39,6 +39,21 @@ except ImportError:
     def tqdm(x, **kwargs): return x
 
 
+def enable_mc_dropout(model: nn.Module) -> nn.Module:
+    """
+    Eval mode everywhere except Dropout layers.
+
+    Calling model.train() for Monte Carlo Dropout would also put the ResNet's
+    BatchNorm layers in training mode, so every prediction would update their
+    running statistics and depend on the other frames in the batch.
+    """
+    model.eval()
+    for m in model.modules():
+        if isinstance(m, nn.Dropout):
+            m.train()
+    return model
+
+
 # ─── Fusion Dataset ─────────────────────────────────────────────────────────
 class FusionDataset(Dataset):
     """
@@ -62,19 +77,23 @@ class FusionDataset(Dataset):
     def __len__(self):
         return len(self.entries)
 
-    def _generate_vehicle_graph(self, is_crash: bool, seq_len: int = 10):
-        """Generate synthetic vehicle interaction sequence matching the label."""
+    def _generate_vehicle_graph(self, seq_len: int = 10):
+        """
+        Synthetic background traffic for the graph branch.
+
+        The CCD clips come without per-vehicle tracks, so this graph is random
+        traffic that does NOT depend on the clip's label. An earlier version
+        made two vehicles converge whenever label == 1, which let the model
+        read the answer from the graph instead of learning it from the video.
+        Until real ByteTrack graphs are extracted from the clips, the fusion
+        model learns crash signal from the video stream only.
+        """
         N = self.num_vehicles
         T = seq_len
 
         positions = self.rng.randn(N, 2) * 20
         velocities = self.rng.randn(N, 2) * 5 + np.array([10.0, 0.0])
         accelerations = self.rng.randn(N, 2) * 0.5
-
-        if is_crash:
-            positions[1] = positions[0] + np.array([15.0, 3.0])
-            velocities[0] = np.array([12.0, 0.5])
-            velocities[1] = np.array([-8.0, -0.3])
 
         frames = []
         for t in range(T):
@@ -118,7 +137,7 @@ class FusionDataset(Dataset):
             frames_t[t] = self.normalize(frames_t[t])
 
         # Generate vehicle graph
-        graph_seq = self._generate_vehicle_graph(is_crash=(label == 1))
+        graph_seq = self._generate_vehicle_graph()
         graph_t = torch.from_numpy(graph_seq)  # (10, N, 16)
 
         return frames_t, graph_t, torch.tensor(label, dtype=torch.long)
@@ -157,11 +176,13 @@ class CrashPredictionSystem(nn.Module):
     Output: crash probability, risk score, uncertainty estimate
     """
     def __init__(self, d_model=256, n_heads=8, n_layers=4, dropout=0.15,
-                 num_vehicles=6, freeze_backbone=True):
+                 num_vehicles=6, freeze_backbone=True, pretrained_backbone=True):
         super().__init__()
 
         # ── Sub-model 1: Visual backbone ──────────────────────────────
-        self.backbone = ResNetBackbone(pretrained=True)
+        # pretrained_backbone=False skips the ImageNet download, e.g. when a
+        # checkpoint will overwrite the weights anyway, or in tests.
+        self.backbone = ResNetBackbone(pretrained=pretrained_backbone)
         if freeze_backbone:
             for p in self.backbone.parameters():
                 p.requires_grad = False
@@ -235,7 +256,16 @@ class CrashPredictionSystem(nn.Module):
         # ── Fusion ────────────────────────────────────────────────────
         # Combine all signals
         combined = torch.cat([mstt_logits, gnn_logits, gnn_risk], dim=-1)  # (B, 5)
-        fusion_weights = self.fusion_gate(combined)  # (B, 3)
+        fusion_weights = self.fusion_gate(combined)  # (B, 3), sums to 1
+
+        # Scale each signal by its gate weight, so the model can learn to lean
+        # on the video or on the graph per sample. (Earlier the weights were
+        # computed and returned but never applied.)
+        combined = torch.cat([
+            mstt_logits * fusion_weights[:, 0:1],
+            gnn_logits * fusion_weights[:, 1:2],
+            gnn_risk * fusion_weights[:, 2:3],
+        ], dim=-1)
 
         # MC Dropout for Bayesian uncertainty
         if mc_samples > 1:
@@ -281,7 +311,7 @@ def train_one_epoch(model, loader, criterion, optimizer, scaler, device, epoch):
         labels = labels.to(device)
 
         optimizer.zero_grad()
-        with autocast('cuda'):
+        with autocast(device.type, enabled=device.type == 'cuda'):
             output = model(vis, graph)
             logits = output["logits"]
             loss = criterion(logits, labels)
@@ -303,7 +333,7 @@ def train_one_epoch(model, loader, criterion, optimizer, scaler, device, epoch):
 
 @torch.no_grad()
 def validate(model, loader, criterion, device, mc_samples=10):
-    model.train()  # Keep dropout active for MC sampling
+    enable_mc_dropout(model)  # dropout on for MC sampling, BatchNorm frozen
     tp = fp = fn = tn = 0
     total_loss = total = 0
     uncertainties = []
@@ -375,10 +405,11 @@ def main():
 
     print(f"  Train: {len(train_ds)}, Val: {len(val_ds)}\n")
 
+    pin = device.type == 'cuda'
     train_loader = DataLoader(train_ds, batch_size=args.batch, shuffle=True,
-                              num_workers=2, pin_memory=True, drop_last=True)
+                              num_workers=2, pin_memory=pin, drop_last=True)
     val_loader   = DataLoader(val_ds, batch_size=args.batch, shuffle=False,
-                              num_workers=2, pin_memory=True)
+                              num_workers=2, pin_memory=pin)
 
     # ── Model ─────────────────────────────────────────────────────────────
     model = CrashPredictionSystem(
@@ -416,7 +447,7 @@ def main():
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=args.epochs, eta_min=1e-6
     )
-    scaler = GradScaler('cuda')
+    scaler = GradScaler(device.type, enabled=device.type == 'cuda')
 
     ckpt_dir = ROOT / "checkpoints" / "fusion"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -479,15 +510,18 @@ def main():
     dummy_graph = torch.randn(1, 10, 6, 16).to(device)
 
     # Warmup
-    for _ in range(5):
-        model(dummy_vis, dummy_graph)
+    with torch.no_grad():
+        for _ in range(5):
+            model(dummy_vis, dummy_graph)
 
     latencies = []
+    sync = torch.cuda.synchronize if device.type == 'cuda' else (lambda: None)
     for _ in range(50):
-        torch.cuda.synchronize()
+        sync()
         t0 = time.perf_counter()
-        model(dummy_vis, dummy_graph, mc_samples=args.mc_samples)
-        torch.cuda.synchronize()
+        with torch.no_grad():
+            model(dummy_vis, dummy_graph, mc_samples=args.mc_samples)
+        sync()
         latencies.append((time.perf_counter() - t0) * 1000)
 
     mean_lat = np.mean(latencies)
