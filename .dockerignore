@@ -54,3 +54,7 @@ logs/
 tmp/
 temp/
 *.tmp
+
+# ── Dashboard ──
+dashboard/node_modules/
+dashboard/dist/
