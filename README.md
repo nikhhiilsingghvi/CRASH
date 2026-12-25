@@ -82,7 +82,7 @@ cd CRASH
 python -m venv venv
 source venv/bin/activate          # Windows: venv\Scripts\activate
 pip install -r requirements.txt   # without an NVIDIA GPU, install onnxruntime in place of onnxruntime-gpu
-python -m pytest                  # 14 tests, a few seconds on a laptop CPU
+python -m pytest                  # 17 tests, a few seconds on a laptop CPU
 ```
 
 YOLOv8 weights (`yolov8s.pt`) download automatically on first run.
@@ -128,6 +128,18 @@ docker compose up -d     # the API service reserves a GPU: needs the NVIDIA Cont
 ---
 
 ## Training
+
+### Low-disk benchmark (start here)
+
+One command trains and tests the video model on a balanced CCD subset without writing any frames to disk. Each clip goes through a frozen ResNet18 once and is kept as a 50 × 512 feature array (about 50 KB), so 300 crash + 300 normal clips need about 30 MB besides the videos.
+
+```bash
+python scripts/ccd_benchmark.py --ccd-dir Datasets/CarCrash/videos --clips-per-class 300
+```
+
+It expects CCD's `Crash-1500/`, `Normal/` and `Crash-1500.txt`. Crash clips cut from the same YouTube video stay in the same split. Results go to `results/ccd_benchmark/results.json`: clip-level AP, AUROC, precision, recall and F1; how many crash clips were warned before CCD's labelled accident frame and how early (mean time-to-accident); and frame-level AP on crash clips only, which checks the model reacts to the accident rather than to the clip's source. The weights it saves (`mstt_ccd.pt`) load into `train_fusion.py` if copied to `checkpoints/crash_predictor/best.pt`.
+
+### Full pipeline
 
 Datasets are not in the repo. `scripts/prepare_datasets.py` expects them under `Datasets/` (paths at the top of the script).
 
@@ -177,7 +189,8 @@ These are the honest gaps, and the next things to fix.
 - [x] ONNX export with an output check
 - [ ] Extract ByteTrack vehicle graphs from CCD clips and retrain fusion on them
 - [ ] Use CCD accident-frame annotations in the evaluation list
-- [ ] Train and report results on a held-out CCD split
+- [x] Low-disk CCD train/test script with a held-out split
+- [ ] Report its results in this README
 - [ ] Camera calibration so TTC is in metres and seconds
 - [ ] TensorRT FP16/INT8 engine timed on a Jetson
 - [ ] CARLA synthetic crashes for rare scenarios
