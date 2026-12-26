@@ -82,7 +82,7 @@ cd CRASH
 python -m venv venv
 source venv/bin/activate          # Windows: venv\Scripts\activate
 pip install -r requirements.txt   # without an NVIDIA GPU, install onnxruntime in place of onnxruntime-gpu
-python -m pytest                  # 17 tests, a few seconds on a laptop CPU
+python -m pytest                  # 21 tests, under a minute on a laptop CPU
 ```
 
 YOLOv8 weights (`yolov8s.pt`) download automatically on first run.
@@ -131,13 +131,23 @@ docker compose up -d     # the API service reserves a GPU: needs the NVIDIA Cont
 
 ### Low-disk benchmark (start here)
 
-One command trains and tests the video model on a balanced CCD subset without writing any frames to disk. Each clip goes through a frozen ResNet18 once and is kept as a 50 × 512 feature array (about 50 KB), so 300 crash + 300 normal clips need about 30 MB besides the videos.
+One command trains and tests the video model on CCD's 1,500 crash clips without writing any frames to disk. Each clip goes through a frozen ResNet18 once and is kept as a 50 × 512 feature array (about 50 KB).
 
 ```bash
-python scripts/ccd_benchmark.py --ccd-dir Datasets/CarCrash/videos --clips-per-class 300
+python scripts/ccd_benchmark.py --ccd-dir Datasets/CarCrash/videos
 ```
 
-It expects CCD's `Crash-1500/`, `Normal/` and `Crash-1500.txt`. Crash clips cut from the same YouTube video stay in the same split. Results go to `results/ccd_benchmark/results.json`: clip-level AP, AUROC, precision, recall and F1; how many crash clips were warned before CCD's labelled accident frame and how early (mean time-to-accident); and frame-level AP on crash clips only, which checks the model reacts to the accident rather than to the clip's source. The weights it saves (`mstt_ccd.pt`) load into `train_fusion.py` if copied to `checkpoints/crash_predictor/best.pt`.
+It expects CCD's `Crash-1500/` and `Crash-1500.txt`. The question it asks: given 1 second of video from before the accident, does the accident start within the next second? Clips cut from the same YouTube video stay in the same split.
+
+CCD's normal clips are not used. They come from BDD100K and the crash clips from YouTube, so crash-vs-normal scores mostly measure the source: a classifier that sees only the first frame reaches AP 0.98.
+
+The main number is time-matched AUROC, which compares only windows taken at the same clip time. Accidents in CCD always start 3.0 to 4.9 s into the clip, so elapsed time alone scores well on ordinary AP; on the time-matched score it gets exactly 0.5. Results go to `results/ccd_benchmark/results.json`. The weights it saves (`mstt_ccd.pt`) load into `train_fusion.py` if copied to `checkpoints/crash_predictor/best.pt`.
+
+To score the tracking + time-to-collision rule on the same test, with no training:
+
+```bash
+python scripts/ccd_ttc_benchmark.py --ccd-dir Datasets/CarCrash/videos
+```
 
 ### Full pipeline
 
