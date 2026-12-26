@@ -103,10 +103,7 @@ class CrashScenarioTester:
         detection_frame = None
         
         # Each clip starts with an empty tracker and buffer
-        self.pipeline.track_history.clear()
-        self.pipeline.feature_buffer.clear()
-        if self.pipeline.detector_model is not None and getattr(self.pipeline.detector_model, 'predictor', None):
-            self.pipeline.detector_model.predictor = None  # resets ByteTrack IDs
+        self.pipeline.reset()
 
         # Process each frame
         for frame_idx in tqdm(range(total_frames), desc=f"Processing {scenario_name}"):

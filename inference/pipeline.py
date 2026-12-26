@@ -100,6 +100,16 @@ class CrashDetectionPipeline:
             print(f"Warning: detector weights not found at {det_model_path}; detection is off")
         self.track_history = {}  # track_id -> history
 
+    def reset(self):
+        """Forget everything about the last video. Call between clips."""
+        self.track_history.clear()
+        self.feature_buffer.clear()
+        # Keep the predictor: a new one re-registers the tracking hook, and the
+        # tracker then updates several times per frame.
+        predictor = getattr(self.detector_model, 'predictor', None)
+        for tracker in getattr(predictor, 'trackers', []):
+            tracker.reset()
+
     def _detect(self, frame):
         """YOLOv8 detection with ByteTrack IDs that persist across frames."""
         # shortcut: tracker state is per process, so run one process per camera
